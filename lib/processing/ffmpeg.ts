@@ -10,6 +10,14 @@ if (ffmpegInstaller && ffmpegInstaller.path) {
 
 export function convertToMp3Stream(inputStream: Readable, bitrate = 192): Readable {
   const passThrough = new PassThrough();
+  const failStream = (err: unknown) => {
+    const msg = err instanceof Error ? err.message : String(err);
+    if (!passThrough.destroyed) {
+      passThrough.destroy(err instanceof Error && err.name === "AppError" ? err : new ProcessingError(`FFmpeg conversion failed: ${msg}`));
+    }
+  };
+
+  inputStream.on("error", failStream);
 
   try {
     ffmpeg(inputStream)
@@ -23,7 +31,7 @@ export function convertToMp3Stream(inputStream: Readable, bitrate = 192): Readab
       })
       .on("error", (err) => {
         console.error("[FFmpeg] Transcoding error:", err.message);
-        passThrough.destroy(new ProcessingError(`FFmpeg conversion failed: ${err.message}`));
+        failStream(err);
       })
       .pipe(passThrough, { end: true });
   } catch (err: unknown) {
@@ -35,25 +43,87 @@ export function convertToMp3Stream(inputStream: Readable, bitrate = 192): Readab
 }
 
 /**
+ * Waits until a Node.js Readable stream either buffers its first chunk / reaches end,
+ * or emits an error, so route handlers can return a proper HTTP error before streaming starts.
+ */
+export function waitForStreamStart(stream: Readable): Promise<void> {
+  if (stream.destroyed) {
+    return Promise.reject(new ProcessingError("Media stream was closed before starting."));
+  }
+  if (stream.readableLength > 0 || stream.readableEnded) {
+    return Promise.resolve();
+  }
+
+  return new Promise<void>((resolve, reject) => {
+    const cleanup = () => {
+      stream.removeListener("readable", onReady);
+      stream.removeListener("end", onReady);
+      stream.removeListener("error", onError);
+      stream.removeListener("close", onClose);
+    };
+
+    const onReady = () => {
+      cleanup();
+      resolve();
+    };
+
+    const onError = (err: unknown) => {
+      cleanup();
+      reject(err);
+    };
+
+    const onClose = () => {
+      cleanup();
+      reject(new ProcessingError("Media stream closed unexpectedly before delivering data."));
+    };
+
+    stream.once("readable", onReady);
+    stream.once("end", onReady);
+    stream.once("error", onError);
+    stream.once("close", onClose);
+  });
+}
+
+/**
  * Converts a Node.js Readable stream into a modern WHATWG / Web ReadableStream
  * compatible with Next.js Response streaming.
  */
 export function nodeToWebStream(nodeStream: Readable): ReadableStream<Uint8Array> {
+  let settled = false;
+
   return new ReadableStream<Uint8Array>({
     start(controller) {
       nodeStream.on("data", (chunk: Buffer | Uint8Array) => {
-        controller.enqueue(new Uint8Array(chunk));
+        if (settled) return;
+        try {
+          controller.enqueue(new Uint8Array(chunk));
+        } catch {
+          settled = true;
+        }
       });
 
       nodeStream.on("end", () => {
-        controller.close();
+        if (settled) return;
+        settled = true;
+        try {
+          controller.close();
+        } catch {
+          // Stream already closed or cancelled
+        }
       });
 
       nodeStream.on("error", (err) => {
-        controller.error(err);
+        if (settled) return;
+        settled = true;
+        try {
+          controller.error(err);
+        } catch {
+          // Stream already closed or cancelled
+        }
       });
     },
     cancel() {
+      settled = true;
       if (typeof (nodeStream as unknown as { destroy?: () => void }).destroy === "function") {
         (nodeStream as unknown as { destroy: () => void }).destroy();
       }

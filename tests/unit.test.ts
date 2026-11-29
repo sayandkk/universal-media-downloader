@@ -2,7 +2,11 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { parseAndValidateMediaUrl, detectPlatformFromInput } from "../lib/validators/media-url";
 import { checkRateLimit } from "../lib/security/rate-limiter";
-import { ValidationError, UnsupportedPlatformError, RateLimitError } from "../lib/errors";
+import { PassThrough } from "node:stream";
+import { YtdlError } from "@distube/ytdl-core";
+import { mapYoutubeError } from "../lib/extractors/youtube";
+import { waitForStreamStart } from "../lib/processing/ffmpeg";
+import { AppError, MediaNotFoundError, RateLimitError, ValidationError, UnsupportedPlatformError } from "../lib/errors";
 
 test("URL Validation — Standard YouTube Video", () => {
   const result = parseAndValidateMediaUrl("https://www.youtube.com/watch?v=dQw4w9WgXcQ");
@@ -110,5 +114,33 @@ test("Rate Limiter — Sliding window enforcement", () => {
   }
   // 6th request should fail
   assert.throws(() => checkRateLimit(testIp, "analyze", 5, 1000), RateLimitError);
+});
+
+test("YouTube Error Mapping — Distinguishes BOT_CHECK from PRIVATE", () => {
+  const botErr = new YtdlError("BOT_CHECK", "Could not play _h5CfjuiiXo: Sign in to confirm you're not a bot");
+  const mappedBot = mapYoutubeError(botErr);
+  assert(mappedBot instanceof AppError);
+  assert.equal(mappedBot.statusCode, 503);
+  assert.equal(mappedBot.code, "YOUTUBE_BOT_CHECK");
+  assert(mappedBot.userMessage.includes("YOUTUBE_COOKIE") || mappedBot.userMessage.includes("YOUTUBE_PROXY_URL"));
+
+  const rateErr = new YtdlError("RATE_LIMITED", "429 Too Many Requests");
+  assert(mapYoutubeError(rateErr) instanceof RateLimitError);
+
+  const privateErr = new YtdlError("PRIVATE", "This video is private");
+  assert(mapYoutubeError(privateErr) instanceof MediaNotFoundError);
+});
+
+test("Stream Start Guard — Resolves on chunk and rejects on early error", async () => {
+  const okStream = new PassThrough();
+  const readyPromise = waitForStreamStart(okStream);
+  okStream.write(Buffer.from("hello"));
+  await readyPromise;
+  okStream.destroy();
+
+  const errStream = new PassThrough();
+  const errPromise = waitForStreamStart(errStream);
+  errStream.destroy(new Error("upstream 403"));
+  await assert.rejects(errPromise, /upstream 403/);
 });
 

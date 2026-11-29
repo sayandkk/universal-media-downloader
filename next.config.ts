@@ -6,6 +6,7 @@ const nextConfig: NextConfig = {
     "@ffmpeg-installer/ffmpeg",
     "fluent-ffmpeg",
     "snapsave-media-downloader",
+    "undici",
   ],
   images: {
     remotePatterns: [

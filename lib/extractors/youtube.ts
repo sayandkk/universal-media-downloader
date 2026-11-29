@@ -1,9 +1,140 @@
-import { Ytdl, type VideoInfo, type VideoFormat } from "@distube/ytdl-core";
+import { Ytdl, YtdlError, type VideoInfo } from "@distube/ytdl-core";
 import { MediaFormat, MediaMetadata } from "../../types/media";
-import { MediaNotFoundError, ProcessingError } from "../errors";
+import { AppError, MediaNotFoundError, ProcessingError, RateLimitError } from "../errors";
 
-// Create a singleton instance with modern client configuration
-const ytdl = new Ytdl();
+type YtdlFetch = NonNullable<ConstructorParameters<typeof Ytdl>[0]>["fetch"];
+
+let cachedYtdlKey: string | null = null;
+let cachedYtdlInstance: Ytdl | null = null;
+
+function createProxyFetch(proxyUrl: string): YtdlFetch {
+  // Dynamically load undici so proxy support only activates when YOUTUBE_PROXY_URL is configured
+  // eslint-disable-next-line @typescript-eslint/no-require-imports
+  const { ProxyAgent, fetch: undiciFetch } = require("undici") as typeof import("undici");
+  const dispatcher = new ProxyAgent(proxyUrl);
+
+  return ((input: RequestInfo | URL, init?: RequestInit) => {
+    const target = input instanceof Request ? input.url : input;
+    return undiciFetch(target, {
+      ...(init as Parameters<typeof undiciFetch>[1]),
+      dispatcher,
+    }) as unknown as Promise<Response>;
+  }) as YtdlFetch;
+}
+
+export function getYtdlClient(): Ytdl {
+  const cookie = process.env.YOUTUBE_COOKIE?.trim() || undefined;
+  const proxyUrl = process.env.YOUTUBE_PROXY_URL?.trim() || undefined;
+  const key = `${cookie ?? ""}|${proxyUrl ?? ""}`;
+
+  if (cachedYtdlInstance && cachedYtdlKey === key) {
+    return cachedYtdlInstance;
+  }
+
+  const options: ConstructorParameters<typeof Ytdl>[0] = {};
+  if (cookie) {
+    (options as { cookie?: string }).cookie = cookie;
+  }
+  if (proxyUrl) {
+    (options as { fetch?: YtdlFetch }).fetch = createProxyFetch(proxyUrl);
+  }
+
+  cachedYtdlInstance = new Ytdl(options);
+  cachedYtdlKey = key;
+  return cachedYtdlInstance;
+}
+
+export function mapYoutubeError(err: unknown): AppError {
+  if (err instanceof AppError) {
+    return err;
+  }
+
+  if (YtdlError.is(err)) {
+    const attemptSummary = err.attempts
+      ?.map((a) => `${a.client}(${a.step}:${a.code})`)
+      .join(", ");
+    console.error(`[YouTube] YtdlError ${err.code}: ${err.message}${attemptSummary ? ` [attempts: ${attemptSummary}]` : ""}`);
+
+    switch (err.code) {
+      case "BOT_CHECK":
+        return new AppError(
+          err.message,
+          503,
+          "YOUTUBE_BOT_CHECK",
+          "YouTube blocked this server IP with a bot check (common on cloud/Vercel hosts). Configure YOUTUBE_COOKIE or YOUTUBE_PROXY_URL in your deployment environment variables, or try again later."
+        );
+      case "RATE_LIMITED":
+        return new RateLimitError(
+          err.message,
+          "YouTube temporarily rate-limited requests from this server. Please try again shortly or configure YOUTUBE_PROXY_URL."
+        );
+      case "AGE_RESTRICTED":
+        return new MediaNotFoundError(
+          err.message,
+          "This YouTube video is age-restricted and requires an authenticated YOUTUBE_COOKIE on the server."
+        );
+      case "PRIVATE":
+      case "MEMBERS_ONLY":
+      case "PREMIUM_ONLY":
+        return new MediaNotFoundError(
+          err.message,
+          "This YouTube video is private, members-only, or requires YouTube Premium."
+        );
+      case "NOT_FOUND":
+      case "NOT_STARTED":
+        return new MediaNotFoundError(
+          err.message,
+          "The requested YouTube video does not exist, was removed, or has not started yet."
+        );
+      case "REGION_BLOCKED":
+        return new MediaNotFoundError(
+          err.message,
+          "This YouTube video is blocked in the server's region."
+        );
+      case "AUTH_FAILED":
+        return new AppError(
+          err.message,
+          503,
+          "YOUTUBE_AUTH_FAILED",
+          "The configured YOUTUBE_COOKIE was rejected or expired. Please refresh your YouTube cookies."
+        );
+      default:
+        return new ProcessingError(
+          `Failed to process YouTube video (${err.code}): ${err.message}`,
+          "Could not retrieve media streams from YouTube. Please check the link and try again."
+        );
+    }
+  }
+
+  const msg = err instanceof Error ? err.message : String(err);
+  console.error("[YouTube] Unexpected error:", msg);
+
+  if (msg.includes("not a bot") || msg.includes("BOT_CHECK")) {
+    return new AppError(
+      msg,
+      503,
+      "YOUTUBE_BOT_CHECK",
+      "YouTube blocked this server IP with a bot check. Configure YOUTUBE_COOKIE or YOUTUBE_PROXY_URL on the server."
+    );
+  }
+  if (msg.includes("private")) {
+    return new MediaNotFoundError(
+      "This YouTube video is private or age-restricted.",
+      "This video cannot be accessed because it is private, age-restricted, or removed."
+    );
+  }
+  if (msg.includes("Video unavailable") || msg.includes("not found")) {
+    return new MediaNotFoundError(
+      "YouTube video not found.",
+      "The requested YouTube video does not exist or has been removed."
+    );
+  }
+
+  return new ProcessingError(
+    `Failed to analyze YouTube video: ${msg}`,
+    "Could not retrieve media details from YouTube. Please check the link and try again."
+  );
+}
 
 function formatDuration(seconds: number): string {
   if (isNaN(seconds) || seconds <= 0) return "0:00";
@@ -29,29 +160,16 @@ function formatBytes(bytes?: number): string | undefined {
   return `${val.toFixed(1)} ${units[idx]}`;
 }
 
-export async function analyzeYoutubeVideo(normalizedUrl: string, videoId: string): Promise<MediaMetadata> {
+export async function analyzeYoutubeVideoWithInfo(
+  normalizedUrl: string,
+  videoId: string
+): Promise<{ metadata: MediaMetadata; info: VideoInfo }> {
   let info: VideoInfo;
 
   try {
-    info = await ytdl.getInfo(normalizedUrl);
+    info = await getYtdlClient().getInfo(normalizedUrl);
   } catch (err: unknown) {
-    const msg = err instanceof Error ? err.message : String(err);
-    if (msg.includes("private") || msg.includes("Sign in")) {
-      throw new MediaNotFoundError(
-        "This YouTube video is private or age-restricted.",
-        "This video cannot be accessed because it is private, age-restricted, or removed."
-      );
-    }
-    if (msg.includes("Video unavailable") || msg.includes("not found")) {
-      throw new MediaNotFoundError(
-        "YouTube video not found.",
-        "The requested YouTube video does not exist or has been removed."
-      );
-    }
-    throw new ProcessingError(
-      `Failed to analyze YouTube video: ${msg}`,
-      "Could not retrieve media details from YouTube. Please check the link and try again."
-    );
+    throw mapYoutubeError(err);
   }
 
   const details = info.videoDetails;
@@ -182,7 +300,7 @@ export async function analyzeYoutubeVideo(normalizedUrl: string, videoId: string
     }
   }
 
-  return {
+  const metadata: MediaMetadata = {
     id: videoId,
     platform: "youtube",
     originalUrl: normalizedUrl,
@@ -194,15 +312,24 @@ export async function analyzeYoutubeVideo(normalizedUrl: string, videoId: string
     formats: formatList,
     publishedAt: details.publishDate,
   };
+
+  return { metadata, info };
+}
+
+export async function analyzeYoutubeVideo(normalizedUrl: string, videoId: string): Promise<MediaMetadata> {
+  const { metadata } = await analyzeYoutubeVideoWithInfo(normalizedUrl, videoId);
+  return metadata;
 }
 
 export function getYoutubeDownloadStream(
-  url: string,
+  urlOrInfo: string | VideoInfo,
   itagOrSpecial: string
 ) {
+  const client = getYtdlClient();
+
   if (itagOrSpecial === "audio-mp3") {
     // Request highest audio quality stream for conversion
-    return ytdl.download(url, {
+    return client.download(urlOrInfo, {
       quality: "highestaudio",
       filter: (f) => !f.hasVideo && f.hasAudio,
     });
@@ -210,11 +337,11 @@ export function getYoutubeDownloadStream(
 
   const itagNum = parseInt(itagOrSpecial, 10);
   if (!isNaN(itagNum)) {
-    return ytdl.download(url, { quality: itagNum });
+    return client.download(urlOrInfo, { quality: itagNum });
   }
 
   // Fallback to highest progressive format
-  return ytdl.download(url, {
+  return client.download(urlOrInfo, {
     quality: "highest",
     filter: (f) => f.hasVideo && f.hasAudio,
   });

@@ -6,7 +6,9 @@ import { analyzeInstagramMedia } from "@/lib/extractors/instagram";
 import { analyzeFacebookVideo } from "@/lib/extractors/facebook";
 import { AppError, formatErrorResponse } from "@/lib/errors";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 export async function POST(req: NextRequest) {
   try {

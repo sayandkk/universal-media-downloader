@@ -1,14 +1,20 @@
 import { NextRequest, NextResponse } from "next/server";
 import { checkRateLimit, getClientIp } from "@/lib/security/rate-limiter";
 import { parseAndValidateMediaUrl } from "@/lib/validators/media-url";
-import { analyzeYoutubeVideo, getYoutubeDownloadStream } from "@/lib/extractors/youtube";
+import {
+  analyzeYoutubeVideoWithInfo,
+  getYoutubeDownloadStream,
+  mapYoutubeError,
+} from "@/lib/extractors/youtube";
 import { analyzeInstagramMedia } from "@/lib/extractors/instagram";
 import { analyzeFacebookVideo, getFacebookStreamInfo } from "@/lib/extractors/facebook";
-import { convertToMp3Stream, nodeToWebStream } from "@/lib/processing/ffmpeg";
+import { convertToMp3Stream, nodeToWebStream, waitForStreamStart } from "@/lib/processing/ffmpeg";
 import { AppError, formatErrorResponse, ProcessingError } from "@/lib/errors";
 import { Readable } from "stream";
 
+export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
+export const maxDuration = 60;
 
 function buildSafeContentDisposition(rawTitle: string, ext: string): string {
   // Strip illegal filesystem characters for Windows, macOS, and Linux
@@ -46,11 +52,16 @@ async function handleDownload(url: string, formatId: string) {
 
   // --- YouTube Download Pipeline ---
   if (parsed.platform === "youtube") {
-    const meta = await analyzeYoutubeVideo(parsed.normalizedUrl, parsed.id);
+    const { metadata: meta, info } = await analyzeYoutubeVideoWithInfo(parsed.normalizedUrl, parsed.id);
 
     if (formatId === "audio-mp3") {
-      const rawAudioStream = getYoutubeDownloadStream(parsed.normalizedUrl, "audio-mp3");
+      const rawAudioStream = getYoutubeDownloadStream(info, "audio-mp3");
       const mp3Stream = convertToMp3Stream(rawAudioStream, 192);
+      try {
+        await waitForStreamStart(mp3Stream);
+      } catch (err: unknown) {
+        throw mapYoutubeError(err);
+      }
       const webStream = nodeToWebStream(mp3Stream);
 
       return new Response(webStream, {
@@ -66,7 +77,12 @@ async function handleDownload(url: string, formatId: string) {
     const ext = targetFormat?.container || "mp4";
     const mimeType = ext === "webm" ? "video/webm" : ext === "m4a" ? "audio/mp4" : "video/mp4";
 
-    const videoStream = getYoutubeDownloadStream(parsed.normalizedUrl, formatId);
+    const videoStream = getYoutubeDownloadStream(info, formatId);
+    try {
+      await waitForStreamStart(videoStream);
+    } catch (err: unknown) {
+      throw mapYoutubeError(err);
+    }
     const webStream = nodeToWebStream(videoStream);
 
     return new Response(webStream, {
