@@ -23,6 +23,8 @@ export const SITE_CONFIG = {
     "Video to MP3 Converter",
     "Extract Audio from Video",
     "Online MP4 Downloader",
+    "Audio Extractor",
+    "Fast Media Utility",
     "Download Video Without Watermark",
     "Fast Online Media Converter",
     "High Quality Audio Extractor",

@@ -12,7 +12,7 @@ import {
   FaqJsonLd,
 } from "@/components/seo/json-ld";
 import { SITE_CONFIG } from "@/lib/seo/config";
-import { Sparkles, ShieldCheck, Zap, ArrowRight, Film, Music, CheckCircle2 } from "lucide-react";
+import { Sparkles, ShieldCheck, Zap, ArrowRight, Music, CheckCircle2 } from "lucide-react";
 import { YoutubeIcon, InstagramIcon, FacebookIcon } from "@/components/icons";
 
 export const metadata: Metadata = {
